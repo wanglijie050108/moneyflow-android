@@ -28,8 +28,8 @@ Android 本地自动记账工具。自动读取微信/支付宝/银行的通知�
 |---|---|---|
 | 编译通过 | ✅ | `clean assembleDebug assembleRelease` BUILD SUCCESSFUL，0 warning |
 | 产出可安装 APK | ✅ | release 10.0 MB，apksigner 验证签名有效 |
-| JVM 单元测试 | ✅ | **128 个用例通过**（`gradlew testDebugUnitTest`） |
-| 数据库/导入/迁移测试 | ✅ | **26 个用例通过**，跑在真实 Android 14 上 |
+| JVM 单元测试 | ✅ | **173 个用例通过**（`gradlew testDebugUnitTest`） |
+| 数据库/导入/迁移测试 | ✅ | **32 个用例通过**，跑在真机 REDMI K80 / Android 15 上 |
 | 真实银行短信覆盖率 | ✅ | **19/19**（10 家银行的真实模板） |
 | **自定义规则端到端** | ✅ | 真机验证：内置规则认不出的通知，用自定义规则成功记账 |
 | 结构完整性 | ✅ | `python tools/project_check.py` 全通过 |
@@ -52,9 +52,10 @@ Android 本地自动记账工具。自动读取微信/支付宝/银行的通知�
 | `NotificationFieldCombinationTest` | 12 | 真机通知的字段组合（金额藏在 bigText/subText 里等） |
 | `RuleJsonToleranceTest` | 9 | 手写规则文件的容错（反斜杠未转义等常见错误） |
 | `SampleFormatTest` | 8 | 样本导出格式 |
-| `MoneyTextTest` | 8 | **真机样本回归**：验证码排除、转账通知无金额、长度边界 |
+| `MoneyTextTest` | 10 | **真机样本回归**：验证码排除、转账通知无金额、长度边界、**手输金额解析** |
 | `TransactionRepositoryTest` | 22 | Room 真实读写、去重窗口边界、跨分钟去重回归、CSV 导入去重 |
-| `MigrationTest` | 4 | **v1→v2 迁移不丢数据**（升级 App 的安全保障） |
+| `MigrationTest` | 32 | **迁移不丢数据**：v1→v2、v2→v3、**v3→v4（删掉「中性」方向后按语义落位）** |
+| `PermissionRequestTest` | 16 | **权限弹窗**：何时该弹/不该弹、哪些权限能弹（防「功能被改回跳设置页」）、**启动门**（每次打开都检测、顺序、会话记忆） |
 
 ### 遇到认不出的格式：不用等更新
 
@@ -104,7 +105,7 @@ python tools/real_sms_check.py
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P0 | 骨架 + 数据库 + 手动补录 + 流水列表 | ✅ |
-| P1 | 通知抓取 + 前台保活 | ✅ |
+| P1 | 通知抓取 + 前台保活 + 启动门（每次打开自动检测权限） | ✅ |
 | P2 | 短信抓取 | ✅ |
 | P3 | 用真实样本校准规则 | ⏳ **待你的样本** |
 | P4 | CSV 账单导入 | ✅ **已实现**（不只预留接口） |
@@ -145,6 +146,170 @@ python tools/real_sms_check.py
    此时**收不到任何通知**，而原代码里 `onResume` 的重连请求**实测无效**。
    修复：加 60 秒看门狗主动重绑 + 设置页如实告知「把开关关掉再打开」这一唯一有效操作。
    详见 **[docs/真机验收记录.md](docs/真机验收记录.md)**。
+
+9. **付款被记成收入（方向记反，统计彻底反向）**（2026-10-14 测试发现）：
+   微信的**付款**通知里会写「**收款方**：星巴克 ¥38.50」——「收款方」是个名词（指商家），
+   整句语义是**支出**。但原 `wechat_receive` 规则用的是裸的「收款」二字：
+   ```kotlin
+   Regex("""(?:收款|到账|收到).*?[¥￥]?\s*([\d,]+\.?\d*)""")   // 旧的坏规则
+   ```
+   它命中「收款方」，而这条规则优先级(20) **高于** `wechat_pay_merchant`(15)，
+   于是**一笔支出被记成了收入**。同样的坑在支付宝规则里也有一份。
+   修复：income 规则只保留**能确定是资金入账**的写法
+   （`收款到账 / 已收款 / 收到转账 / 到账` …），并去掉危险的 `.*?` 跨字段抓数字。
+   回归测试：`wechatPayeeLabelIsNotMistakenForIncome`、
+   `wechatPayeeLabelVariantsStayExpense`、`realIncomePhrasingsStillWork`。
+   > 同类问题（`.*?` 把「手续费」「订单号」当金额）也一并修了：
+   > `wechat_withdraw_settled`，回归测试 `withdrawDoesNotCaptureFeeOrOrderNumber`。
+
+10. **「中性」方向被彻底删除**（2026-10-15，用户定下的规矩）：
+    `Direction` 曾经有第三个值 `NEUTRAL`，用来表示「转账/还款/提现这类账户间转移，
+    方向不明确」。现在**只有支出和收入**。
+
+    删除理由：**中性记录在统计上等于没记。** 月度汇总只按 EXPENSE/INCOME 求和，
+    中性记录的金额是黑色无符号数字，既不进支出也不进收入 ——
+    用户提现 500 元，界面上看不出任何变化，只会以为 App 又漏记了。
+    而且提现/还款这些场景方向其实是**确定的**，标 NEUTRAL 只是把「不知道」
+    当成了答案；方向真说不清时，正确做法是**去问用户**（见「待确认转账」）。
+
+    方向约定：提现/取现/充值/转存/还款 → **支出**；到账/入账/转入/收款 → **收入**。
+
+    ⚠️ 连带修了一个隐蔽的坑：**「提现」和「提现到账」只差两个字，方向却相反**
+    （前者是你在别处发起提现，后者是钱进了这张卡），
+    与上面第 9 条的「收款 vs 收款方」是同一类坑。
+    银行侧的 `sms_withdraw_arrival_income` 必须排在提现支出规则前面。
+
+    ⚠️ 数据库迁移：`direction` 列存的是枚举名字字符串，老库里有 `'NEUTRAL'` 行。
+    `MIGRATION_3_4` 按业务语义把它们逐条落成支出或收入 ——
+    不做迁移的话会被 `fromName` 兜底成 EXPENSE，
+    「信用卡还款 3000」会静默变成一笔支出，用户根本不会发现。
+    真机验证：`MigrationTest` 32 个用例全部通过。
+
+11. **「App 自己弹窗要权限」被一次更新弄丢**（2026-10-15，用户报障）：
+
+    这个 App 曾经改成**自己弹系统权限框**（用户点一下就好），而不是把用户丢进
+    系统设置里自己找。用户明确说过「很满意这个改动」，但「更新一次后没有了」。
+
+    根因**不是代码写错，是流程**：那次改动**没提交、也没测试守着**。
+    查 `git log --all`（8 次提交）与 `git log -S` 可以确认 ——
+    `SettingsScreen.kt` 在任何一次提交里**都没有**申请逻辑，
+    `MainActivity.kt` 的 `permissionLauncher` 从初始提交起就一直是
+    「只在 `onCreate` 申请一次」：用户划掉那次弹窗，**再也没有第二次机会**，
+    而设置页按钮只会 `startActivity(系统设置页)`。
+    也就是说被弄丢的版本从来没进过 git，重编译一次就没了。
+
+    修复：抽出**唯一入口** `ui/PermissionRequest.kt`，把「哪些权限能弹」写成代码：
+
+    | 权限 | App 能否自己弹窗 |
+    |---|---|
+    | 短信 / 通知 | ✅ 系统运行时弹窗 |
+    | 忽略电池优化 | ✅ 系统「是否允许」对话框 |
+    | **通知使用权** | ❌ **平台不允许**，只能跳系统列表 |
+
+    最后一行是 Android 的硬限制，不是本项目偷懒 —— App 自己申请不了。
+    所以设置页对它是**如实告知 + 跳转**，不假装能弹。
+
+    ⚠️ 防误伤的**两层**守卫（缺一不可）：
+    - `PermissionRequestTest`（11 个用例）守**逻辑**：何时该弹、哪些能弹
+    - `tools/project_check.py` 第 7 节守**接线**：启动时真的申请了吗？
+      设置页 3 个按钮都接上了吗？逻辑对不对**和**有没有被调用是两件事 ——
+      把 `onCreate` 里的调用删掉，单元测试**照样全绿**，这正是当初弄丢功能的方式。
+
+    这两层守卫本身用**变异测试**验证过：删掉启动申请 → 自检退出码 1；
+    恢复 → 0。（自检第一版用「文件里出现过某函数名就算通过」，
+    实测**漏判** —— 注释里出现过也算，已改为剥掉注释后在代码里匹配。）
+
+### 2026-10-15 两个用户要求的改动
+
+**12. 每次打开软件都自动检测权限，缺了就「要求打开」（启动门）**
+
+用户原话：「每次打开软件自动检测通知权限和后台运行权限，如果没打开就要求打开，
+而不是让用户自己去手动确认。」
+
+落地：`MainActivity.onResume` 每次回到前台都调
+`PermissionRequest.ensureOnAppOpen`（逻辑全在 `ui/PermissionRequest.kt`，
+与设置页共用同一份实现）：
+
+| 权限 | 缺了的时候 App 做什么 |
+|---|---|
+| 通知 `POST_NOTIFICATIONS` / 短信 | 直接弹系统运行时授权框 |
+| 后台运行（忽略电池优化） | 直接弹系统「是否允许」对话框 |
+| 通知使用权 | 平台不允许弹窗，**直接跳**系统开关列表（替用户走到门口） |
+
+防骚扰三件事（缺一不可，都有测试守着）：
+进程级会话记忆（同一项一次打开里最多要求一次，不会从系统界面回来又弹）、
+状态驱动（给全了永远静默）、运行时权限被永久拒绝后靠设置页兜底。
+启动门接线由 `project_check.py` 7.6 守（变异测试验证过：删掉 onResume 里的
+调用 → 自检退出码 1）。
+
+> ⚠️ 这条**故意反转**了旧行为（旧：通知使用权不进启动路径，理由是冷启动会被
+> 拽进系统界面）。用户明确要求「如果没打开就要求打开」—— 主动跳过去是
+> 「替用户打开」，和「让用户自己去设置里找」是两回事。回归测试
+> `notificationAccessIsDemandedOnAppOpen` 钉住新行为。
+
+**13. 检测到转账但没金额：通知里直接快捷填写，不用打开 App**
+
+用户原话：「检测到转账但是不知道金额，就推送个小弹窗让用户快捷填写，
+而不是让用户手动打开软件补充金额。」
+
+落地：转账提醒通知上新增「填入金额」动作（`RemoteInput` 行内输入）——
+用户在通知栏直接输入金额、（可选）点一下「支出/收入」→ 发送 → 直接入库，
+全程不打开 App。金额没读懂会重发带提示的提醒让用户重填；记完有一条
+10 秒自动消失的回执通知。老的「点通知进 App 补」路径保留为兜底
+（点通知正文仍是完整补录弹窗）。金额解析抽成 `MoneyText.parseAmount`
+唯一实现（补录弹窗 / ViewModel / 快捷填写三处共用）。
+
+> 转账通知没有金额是微信/支付宝的行为，不是 bug —— 见下面
+> 「两个绕不过去的限制」。快捷填写只是让「补金额」这件事从
+> 「切到 App、等启动、找记录」变成「在通知里输个数字」。
+
+> ⚠️ **这个功能第一版是坏的，2026-10-15 用户报障后才修对。** 详见第 14 条。
+> 两个真 bug（提醒根本不弹 + 输入框没挂上），而且**当时的自检全部通过**。
+
+**14. 转账提醒「弹不出来」+「输入框根本没挂上」（2026-10-15，用户报障）**
+
+用户原话：「转账后能被检测到，但是**必须还是要回到流水记账 app 内部去填写**」，
+并要的是「像微信或者 QQ 来了新消息给一个在通知栏弹出一个气泡弹窗一样」。
+
+查下来**不是理解偏差，是两个实打实的 bug**，而且第 13 条当时宣称「已实现」：
+
+**bug 1：横幅气泡根本不弹。** 通知通道是用 `IMPORTANCE_DEFAULT` 建的，
+而 **Android 只有 `IMPORTANCE_HIGH` 才会渲染成 heads-up 横幅**。
+同一台真机对照（REDMI K80 / Android 15）：
+本应用 `importance=3` → 不弹；微信「新消息通知」`importance=4` → 正常弹。
+当初为了「语气克制」特意选了 DEFAULT + 无声音 + 无震动，
+顺手把用户真正要的那个「弹一下」也一起删掉了 —— 用户注意不到通知，
+只能点通知正文，而正文点击是**故意保留的「进 App 补录」兜底路径**。
+
+**bug 2：输入框压根没挂到按钮上。** 两个 `RemoteInput` 建出来了，
+但动作用的是 `addAction(0, "填入金额", intent)` 这个**简写形式 —— 它没有输入框**，
+`addRemoteInput(...)` 一次都没调用，两个变量是**死代码**。
+点「填入金额」不会出现金额框，接收器读到 null，只会回一句「没读懂「」」。
+编译器其实报了 `Variable 'directionInput' is never used`，当时被漏看了。
+
+⚠️ 为什么没编译过却没发现：`NotificationCompat.Action.Builder.addRemoteInput()`
+要的是 **androidx** 的 `RemoteInput`，而代码 import 的是 `android.app.RemoteInput`
+（框架版）—— 类型不匹配，编译不过。**很可能就是当初挂不上去、退回简写按钮的原因。**
+所以踩这个坑时记住：**`NotificationCompat` 配 `androidx.core.app.RemoteInput`**。
+
+修复：
+- 通道换新 id `moneyflow_transfer_prompt_v2` + `IMPORTANCE_HIGH` + 提示音/震动。
+  ⚠️ **必须换新 id**：Android 规定**通道重要性一经创建就改不了**，
+  同 id 再 `createNotificationChannel` 传 HIGH 是无效的（实机验证过）。
+  老通道同时 `deleteNotificationChannel` 掉，否则设置页里留一条永不弹的同名通道。
+- 通道改为**启动时**就建（`MoneyFlowApp.onCreate` → `TransferPrompt.ensureChannel`）：
+  老通道只有跑到这儿才会被清掉，等第一笔转账才建的话，
+  用户装完新版本后会一直看到那条错的老通道。
+- 用 `Action.Builder(...).addRemoteInput(amountInput).addRemoteInput(directionInput)`。
+- 快捷填写的 `PendingIntent` 必须 `FLAG_MUTABLE`：RemoteInput 的内容是
+  **系统回填进 intent 的**，`FLAG_IMMUTABLE` 会导致读不到用户输入。
+
+⚠️ **这次的教训比 bug 本身重要**：第 13 条当时有自检 7.7，但它只检查
+「文件里出现了 `RemoteInput.Builder`」—— 于是**检查通过、功能是坏的**。
+这正是本项目反复吃到的那种失败。现在 7.7 要求的是**接线**
+（`addRemoteInput` + `FLAG_MUTABLE`），7.10 守通道必须 `IMPORTANCE_HIGH`
+且要删老通道，7.10b 守通道要启动时建。四条**都做了变异测试**：
+把任何一条改坏 → 自检退出码 1。
 
 ### 两个绕不过去的限制（真机验收发现，务必先读）
 
@@ -196,8 +361,8 @@ Android 会冻结后台进程，此时**授权仍显示已开启，但收不到�
 
 详见 [docs/真机验收记录.md](docs/真机验收记录.md) 问题 1。
 
-> ⚠️ 诚实说明：编译、128 个 JVM 用例、26 个数据库用例、真实银行短信 19/19
-> 都已真实跑通，并且已经在**真机（REDMI K80 / Android 15）**上端到端验证过
+> ⚠️ 诚实说明：编译、166 个 JVM 用例、32 个数据库用例（真机 REDMI K80 / Android 15 实跑）、
+> 真实银行短信 19/19，都已真实跑通，并且已经在**真机**上端到端验证过
 > 「解析 → 记账 → 去重 → 入库」。
 >
 > 但**真机长期使用尚未验证**：隔夜保活、CSV 导入还没在真机上跑过；
@@ -229,7 +394,9 @@ app/src/main/java/com/moneyflow/app/
 │   ├── NotificationCaptureService.kt  ★ 通知监听（主要数据源）
 │   ├── SmsReceiver.kt                 短信接收
 │   ├── KeepAliveService.kt            前台常驻保活
-│   └── BootReceiver.kt                开机自启
+│   ├── BootReceiver.kt                开机自启
+│   ├── TransferPrompt.kt              ★ 转账提醒通知（含行内快捷填写）
+│   └── PendingTransferActionReceiver.kt 「不是转账」/「填入金额」按钮
 │
 └── ui/                          界面层
     ├── TransactionListScreen.kt 主界面：流水列表
@@ -337,16 +504,31 @@ bash tools/run_engine_test.sh
 
 | 组件 | 路径 |
 |---|---|
-| JDK 17 (Temurin) | `C:\Users\24996\jdk17\jdk-17.0.20.1+1` |
+| JDK 17 (Temurin) | `C:\Users\24996\jdk17\jdk-17.0.20.1+1`（含 `javac`，能编译） |
 | Android SDK | `C:\Android\Sdk`（含 platform 34、build-tools 34.0.0） |
 | `local.properties` | 指向 `C:\Android\Sdk`，已写入 |
 
-编译命令（bash）：
+### 一键打包并装到手机（推荐）
 
 ```bash
-export JAVA_HOME="/c/Users/24996/jdk17/jdk-17.0.20.1+1"
+bash tools/build_and_install.sh
+```
+
+编译 → 验签 → 同步交付物 → `adb install` → **把手机上的包拉回来比哈希**，
+每步都有断言。参数：`--no-install` / `--debug` / `--clean`。
+
+> ⚠️ 这条链路上有 6 个「不报错但会做错事」的坑（`JAVA_HOME` 路径形式、
+> MSYS 路径改写、**adb 输出是 CRLF 导致 grep 静默失配**、`adb shell` 二次解析、
+> 交付物残留旧版、缓存导致装了旧包），全部记在
+> **[docs/打包与安装.md](docs/打包与安装.md)**。手工敲命令前请先读那份。
+
+手工编译（bash）：
+
+```bash
+export JAVA_HOME='C:\Users\24996\jdk17\jdk-17.0.20.1+1'   # 注意用 Windows 形式
 export ANDROID_HOME=/c/Android/Sdk
-./gradlew assembleRelease
+export MSYS_NO_PATHCONV=1                                  # 否则 adb 的路径会被改写
+./gradlew clean assembleRelease
 ```
 
 ---
@@ -365,7 +547,7 @@ export ANDROID_HOME=/c/Android/Sdk
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P0 | 骨架 + 数据库 + 手动补录 + 流水列表 | ✅ 已完成并编译通过 |
-| P1 | 通知抓取 + 前台保活 | ✅ 已完成并编译通过 |
+| P1 | 通知抓取 + 前台保活 + 启动门（每次打开自动检测权限） | ✅ 已完成并编译通过 |
 | P2 | 短信抓取 | ✅ 已完成并编译通过 |
 | P3 | 用真实样本校准规则 | 🟡 银行短信已完成（10 家 19/19）；你的实际通知待验证 |
 | P4 | CSV 账单导入对账 | ✅ 已完成（含去重，不是空接口） |

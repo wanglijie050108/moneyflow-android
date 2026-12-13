@@ -1,8 +1,8 @@
 package com.moneyflow.app
 
-import android.Manifest
 import android.app.Application
 import com.moneyflow.app.capture.KeepAliveService
+import com.moneyflow.app.capture.TransferPrompt
 import com.moneyflow.app.parse.CustomRuleStore
 import com.moneyflow.app.parse.ParseEngine
 
@@ -20,23 +20,27 @@ class MoneyFlowApp : Application() {
         } catch (_: Throwable) {
             // 规则文件损坏不应导致 App 起不来，退回只用内置规则
         }
+
+        // 建立（并修正）转账提醒的通知通道。
+        //
+        // ⚠️ 必须在启动时做，不能等第一笔转账才懒建：
+        // 老版本的通道是用 IMPORTANCE_DEFAULT 建的，而**通道重要性创建后改不了**，
+        // 只能换新 id（v2）并删掉老的。只在 [TransferPrompt.show] 里做的话，
+        // 用户装完新版本、还没转账之前，系统设置里那条「永不弹横幅」的老通道
+        // 会一直挂着，用户看到的就是错的。
+        try {
+            TransferPrompt.ensureChannel(this)
+        } catch (_: Throwable) {
+            // 建通道失败（极罕见）不该让 App 起不来；转账时 show() 还会再试一次
+        }
     }
 
-    /** 用户改完规则后调用，让新规则立即生效 */
+    /**
+     * 用户改完规则后调用，让新规则立即生效
+     */
     fun reloadCustomRules() {
         CustomRuleStore.invalidate()
         ParseEngine.setCustomRules(CustomRuleStore.load(this))
-    }
-
-    companion object {
-        /** 运行时需要申请的权限集合 */
-        val RUNTIME_PERMISSIONS = buildList {
-            add(Manifest.permission.RECEIVE_SMS)
-            add(Manifest.permission.READ_SMS)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.toTypedArray()
     }
 }
 
